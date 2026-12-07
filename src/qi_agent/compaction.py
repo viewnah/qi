@@ -167,28 +167,74 @@ def estimate_tokens(text: str) -> int:
     return -(-len(text) // 4)
 
 
+#: 一个图像块按多少**字符**计入预算。**不能说这是 base64 的长度** ——
+#: 一张 2000px 的 JPEG 内联后有几 MB 的 base64,按 chars/4 算就是几十万 token,
+#: 于是刚读了一张图就“超过上下文窗口”触发压缩,把整段对话压掉。
+#: provider 那边一张图的实际计费大致是固定的 patch 数(Anthropic 约 1600 token),
+#: pi 用 4800 字符(≈1200 token)作为保守估计 —— 这里照搬同一个数。
+ESTIMATED_IMAGE_CHARS = 4800
+
+
+def content_chars(content: object) -> int:
+    """`content`(字符串或多段块列表)的**预算字符数**。
+
+    图像块不计它的 base64 长度,而计 `ESTIMATED_IMAGE_CHARS`(见上)。
+    """
+    if isinstance(content, str):
+        return len(content)
+    if not isinstance(content, list):
+        return len(str(content or ""))
+    chars = 0
+    for block in content:
+        if not isinstance(block, dict):
+            chars += len(str(block))
+        elif block.get("type") == "image":
+            chars += ESTIMATED_IMAGE_CHARS
+        else:
+            chars += len(str(block.get("text") or ""))
+    return chars
+
+
+def content_tokens(content: object) -> int:
+    """`content` 的 token 估算(见 `content_chars`)。"""
+    return -(-content_chars(content) // 4)
+
+
+def has_image(blocks: object) -> bool:
+    """这段多段内容里有没有图像块。"""
+    return isinstance(blocks, list) and any(
+        isinstance(b, dict) and b.get("type") == "image" for b in blocks)
+
+
 def entry_tokens(entry: dict) -> int:
     """单条 entry 的**上下文** token 估算。
 
-    注意 qi 的 tool 结果是 `type=tool` entry,而 `_history` 只把 `message` 送进上下文
-    (跨轮不带工具结果 —— 那是 qi 现有设计,不是这里改的),所以工具算 0。
+    注意 `type=tool` entry 通常**不进跨轮上下文**(`_history` 只把 `message` 送进
+    上下文),所以工具算 0 —— **唯一的例外是带图的工具结果**:图片没法用文本重建,
+    不进上下文等于读了一次图下一轮就忘干净,所以 `_history` 会把它们作为 user 消息
+    带进上下文(pi 的 toolResult 也是这么进历史的)。带图的那些按 `content_tokens` 算。
     摘要输入会带上工具结果(见 `is_summarizable_entry`),因为那是「发生过什么」的事实。
     """
     kind = entry.get("type")
     if kind == "message":
         role = entry.get("role")
         if role == "tool":
-            return estimate_tokens(str(entry.get("result") or ""))
-        return estimate_tokens(str(entry.get("content") or ""))
+            blocks = entry.get("blocks")
+            return content_tokens(blocks) if has_image(blocks) else estimate_tokens(
+                str(entry.get("result") or ""))
+        return content_tokens(entry.get("content"))
+    if kind == "tool":
+        # 只有带图的工具结果会进上下文(见 `_history`),其余算 0
+        blocks = entry.get("blocks")
+        return content_tokens(blocks) if has_image(blocks) else 0
     if kind in ("compaction", "branch_summary"):
         return estimate_tokens(str(entry.get("summary") or ""))
-    return 0        # tool / dispatch / state / custom(叙述):不进上下文
+    return 0        # dispatch / state / custom(叙述):不进上下文
 
 
 def is_summarizable_entry(entry: dict) -> bool:
     """会不会被送进**摘要模型**的输入(比上下文多一类:工具结果)。"""
     return entry.get("type") == "tool" or is_context_entry(entry)
-
 
 def context_tokens(entries: list[dict]) -> int:
     """一段 entry 序列的上下文体积(按 entry 估算)。"""
@@ -197,8 +243,12 @@ def context_tokens(entries: list[dict]) -> int:
 
 def messages_tokens(messages: list) -> int:
     """已经组好的上下文消息体积 —— 触发压缩时要用**这个**,而不是原始 entry:
-    压缩过的内容不该再计入(否则会每轮都重复触发)。"""
-    return sum(estimate_tokens(str(getattr(m, "content", "") or "")) for m in messages)
+    压缩过的内容不该再计入(否则会每轮都重复触发)。
+
+    用 `content_tokens` 而不是 `estimate_tokens(str(content))`:后者对多段内容会
+    退化成 Python repr(图像块的 base64 全在里面),预算直接爆炸。
+    """
+    return sum(content_tokens(getattr(m, "content", "")) for m in messages)
 
 
 def should_compact(tokens: int, context_window: int, *, enabled: bool = True,
@@ -213,10 +263,13 @@ def should_compact(tokens: int, context_window: int, *, enabled: bool = True,
 
 
 def is_context_entry(entry: dict) -> bool:
-    """这条 entry 会不会变成**上下文消息**(qi:message / compaction / branch_summary)。"""
+    """这条 entry 会不会变成**上下文消息**(qi:message / compaction / branch_summary,
+    外加带图的 `tool` —— 见 `_history`)。"""
     kind = entry.get("type")
     if kind == "message":
         return True
+    if kind == "tool":
+        return has_image(entry.get("blocks"))
     return kind in ("compaction", "branch_summary")
 
 
@@ -345,19 +398,28 @@ def prepare_compaction(branch: list[dict], *, keep_recent_tokens: int = DEFAULT_
 
 
 def serialize_conversation(entries: list[dict]) -> str:
-    """把 entry 序列摊成纯文本给摘要模型(避免它以为要接着对话)。"""
+    """把 entry 序列摊成纯文本给摘要模型(避免它以为要接着对话)。
+
+    图像块摊成一行占位 —— 摘要模型不需要看图,但它**需要知道那里有过一张图**
+    (否则摘要里会出现“用户给了一个空字符串”这种错得离谱的复述)。
+    """
     parts: list[str] = []
     for entry in entries:
         kind = entry.get("type")
         if kind == "message":
             role = entry.get("role")
-            body = str(entry.get("result") if role == "tool" else entry.get("content") or "")
+            body = str(entry.get("result") if role == "tool" else "")
+            if not body:
+                body = _flatten(entry.get("content"))
             if not body.strip():
                 continue
             who = {"user": "User", "assistant": "Assistant", "tool": "Tool"}.get(str(role), str(role))
             parts.append(f"[{who}]: {body}")
         elif kind == "tool":
+            # 带图的工具结果:先把图片摊成占位,再拼它原本的文本
+            images = _image_placeholders(entry.get("blocks"))
             body = str(entry.get("result") or "")
+            body = "\n".join([*images, body]) if images else body
             if body.strip():
                 label = str(entry.get("tool") or "tool")
                 parts.append(f"[Tool {label}]: {body}")
@@ -366,6 +428,58 @@ def serialize_conversation(entries: list[dict]) -> str:
         elif kind == "branch_summary":
             parts.append(f"[Branch summary]: {entry.get('summary')}")
     return "\n\n".join(parts)
+
+
+def _image_placeholders(blocks: object) -> list[str]:
+    """图像块 → `[Image: image/png]` 这类一行占位。"""
+    if not isinstance(blocks, list):
+        return []
+    return [f"[Image: {b.get('mimeType') or 'image'} ({b.get('width')}x{b.get('height')})]"
+            if b.get("width") else f"[Image: {b.get('mimeType') or 'image'}]"
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "image"]
+
+
+def _flatten(content: object) -> str:
+    """多段内容摊成文本(图像 → 占位行)。"""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return "" if content is None else str(content)
+    out: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            out.append(block)
+        elif isinstance(block, dict):
+            if block.get("type") == "image":
+                out.append(f"[Image: {block.get('mimeType') or 'image'}]")
+            else:
+                text = block.get("text")
+                if isinstance(text, str) and text:
+                    out.append(text)
+    return "\n".join(out)
+
+
+def image_context_message(entry: dict) -> ChatMessage:
+    """把一条**带图的工具结果**包成上下文消息(形状对齐 pi 的 toolResult 入历史)。
+
+    为什么是 `user` 而不是 `tool`:`tool` 角色必须配一个同轮的 `tool_call_id`,而这条
+    记录早过了那一轮;provider 对孤儿 tool 消息的处理并不一致(有的直接报错)。
+    pi 转换工具结果带图时也是这么干的 —— 一条 "Attached image(s) from tool result:"
+    开头的 user 消息。
+
+    文本部分保留原始 `result`(通常就是 `# path [image: ...]` 这类说明):模型需要
+    知道这张图是从哪来的、缩放比是多少。
+    """
+    blocks = entry.get("blocks")
+    images = [b for b in (blocks or [])
+              if isinstance(b, dict) and b.get("type") == "image"]
+    if not images:
+        return ChatMessage(role="user", content=str(entry.get("result") or ""))
+    label = str(entry.get("tool") or "tool")
+    text = str(entry.get("result") or "").strip()
+    lead = f"[工具 {label} 返回的图片]" + (f"\n{text}" if text else "")
+    return ChatMessage(role="user", content=[{"type": "text", "text": lead}, *images])
 
 
 def summary_context_message(summary: str, *, kind: str = "compaction") -> ChatMessage:

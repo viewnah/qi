@@ -82,7 +82,7 @@ qi 目前**写入** 8 类,另有 1 类**只读**。
 | --- | --- | --- | --- |
 | `session` | `SessionStore.create()` | 见 §2 | header,不参与树 |
 | `message` | `runtime._persist_final()` / 用户消息落盘 | `role` · `content` · `agent_id` · `usage`(仅助手) | 唯一**进 LLM 上下文**的类型 |
-| `tool` | `runtime._persist_tool()` | `tool` · `args` · `status` · `duration_ms` · `exit_code` · `error` · `result` · `details` | 一次工具往返;结构化字段来自 `AgentRunner`,前端不必解析 `result` 字符串 |
+| `tool` | `runtime._persist_tool()` | `tool` · `args` · `status` · `duration_ms` · `exit_code` · `error` · `result` · `details` · `blocks` | 一次工具往返;结构化字段来自 `AgentRunner`,前端不必解析 `result` 字符串 |
 | `custom` | `runtime._persist_thinking()` / `_persist_narration()` / `append_extension_entry()` | `custom_type` · `content` 或 `data` · `source`+`agent`(扩展写) | **不进上下文**(见 §6) |
 | `compaction` | `compaction.compact()` → `Runtime.compact_session()` | `summary` · `firstKeptEntryId` · `tokensBefore` · `usage` | 一次压缩的产物;`firstKeptEntryId` 决定窗口起点 |
 | `branch_summary` | `Runtime.summarize_branch_for_jump()` | `summary` · `fromId` · `usage` | `/tree` 跳分支时,把「被放弃的那段」压成摘要挂到新位置 |
@@ -106,15 +106,46 @@ qi 目前**写入** 8 类,另有 1 类**只读**。
 
 > 用户消息的 `agent_id` 是"**将处理它的** agent",不是发言者(`"extension"` 表示这条是扩展注入的)。
 
+### 5.1 `tool.blocks`:工具结果里的图片
+
+工具可以交出**多段内容**(目前只有图片)而不是纯文本:`ToolOutcome.blocks` 是一串块,
+形状与 `message.content` 的块数组一致:
+
+```jsonc
+{"type": "tool", "tool": "read", "status": "ok",
+ "result": "# shot.png [image: image/png, 1440x900]",   // 给人和旧消费者看的文本
+ "blocks": [{"type": "image", "mimeType": "image/png",
+             "data": "iVBORw0KG…",                      // base64,无 data: 前缀
+             "width": 1440, "height": 900}]}
+```
+
+三条规矩:
+
+1. **`result` 仍受 8000 字符封顶,`blocks` 不截断。** 截一半 base64 就是个解码不了的坏图,
+   而报错指向 provider,极难查。要么整块留,要么完全不留。
+2. **纯文本工具结果不写 `blocks` 键**(缺省即纯文本),不为旧消费者添噪音。
+3. **图片 base64 内联,不存外部文件**(与 pi 同口径)。为什么不用"内容寻址 + 附件目录"那套:
+   路径可变而对话是每轮重放的历史;文件会消失而会话不会(`fork_at` 复制的是 entry);
+   每轮重新读盘会把 provider 的提示缓存全打掉;还有 TOCTOU。代价是会话文件变大(一张图几 MB),
+   换来的是「导出/重开/复制会话都还是一个文件」。
+
 ## 6. 上下文组装:`custom` 为什么不进上下文
 
-`Runtime._history()` 只看当前分支,且**只读 `message`**,装配规则是:
+`Runtime._history()` 只看当前分支,**只读 `message`,外加一个例外:带图的 `tool`**。装配规则是:
 
 ```text
 最近一次 compaction 的 summary(若有)
   → 从它的 firstKeptEntryId 起头的 message
   → 沿途的 branch_summary
+  → 沿途 blocks 里有图的 tool(转成一条 user 消息)
 ```
+
+**为什么工具结果默认不进上下文,而带图的破例**:文本结果能重新读、重跑,所以 qi 只把"发生过
+什么"留在文件里;但**图片无法用文本重建** —— 若也丢掉,模型读完截图下一轮就问"图呢",
+用户会觉得"我明明给它看过"。破例只覆盖带图的那几条,纯文本工具结果维持原样(零提示词回归)。
+
+转成 `user` 而不是 `tool` 角色:那条记录早过了它配对的 `tool_call_id`,孤儿 tool 消息在部分
+provider 上是硬报错。
 
 思考与叙述做成 `custom` 而不是 `message` 是**刻意的**:它们在界面上要看得见(否则刷新/回放里
 整段消失,直播与回放不一致),但**不能进 LLM 上下文**,否则每一轮都在给模型灌过程文本

@@ -21,6 +21,8 @@ from .compaction import (
     branch_to_summarize,
     compact,
     estimate_tokens,
+    has_image,
+    image_context_message,
     messages_tokens,
     prepare_compaction,
     should_compact,
@@ -50,6 +52,7 @@ from .llm import (
     ThinkingLLMClient,
     chat_message_from_dict,
     normalize_thinking_level,
+    text_of_content,
 )
 from .loader import LoadError, load_top_level_skills, resolve_base_prompt
 from .system_prompt import build_system_prompt, default_base_prompt
@@ -530,7 +533,22 @@ class QiRuntime:
                            shell_path=self.settings.shellPath,
                            project_trusted=self.project_trusted,
                            ui=self.ui,
+                           model_input=self._model_input(),
                            session_env=self._session_env())
+
+    def _model_input(self, client: Any = None) -> list[str]:
+        """当前模型(或给定客户端)的输入能力 → `ToolContext.model_input`。
+
+        取 `spec.supports_image`(定义在 `ResolvedModel`,见 config.py):
+        按模型条目声明的 `input` 判,绝不靠模型名猜 —— 猜错的两个方向都难看
+        (猜成能看就是一轮 400,猜成不能看就是模型凭空少了一只眼)。
+
+        第三方 / 测试替身的 spec 可能没这个字段:按「只能文本」处理 ——
+        发一张图给看不懂的模型会直接挂掉整轮,而只发文本只是少一只眼。
+        """
+        spec = getattr(client if client is not None else self.llm_exec, "spec", None)
+        supports = bool(getattr(spec, "supports_image", False))
+        return ["text", "image"] if supports else ["text"]
 
     def _session_env(self) -> dict[str, str]:
         """这一回合的会话环境变量(pi 的 `exposeSessionEnvironment`)。
@@ -627,12 +645,16 @@ class QiRuntime:
             tools = self.tool_names()          # 继承父的当前集合(不是 catalog 全部)
         name = str(data.get("name") or "subagent")
         run_spec = RunSpec(name=name, prompt=prompt, tools=[str(t) for t in tools])
+        client = self._client_for(data.get("model"))
         ctx = ToolContext(agent_name=name, workdir=self.workdir, ask=self._ask,
                           shell_path=self.settings.shellPath, ui=self.ui,
                           project_trusted=self.project_trusted,
+                          # 子运行的能力必须按**子运行自己的**模型算 —— 照拄父的会让
+                          # 子 agent 用着文本模型却以为能看图(反之更糟:发图 400)。
+                          model_input=self._model_input(client),
                           session_env=self._child_session_env(data.get("model")),
                           abort=abort)
-        runner = AgentRunner(run_spec, self.catalog, self._client_for(data.get("model")),
+        runner = AgentRunner(run_spec, self.catalog, client,
                             # 子运行**也**享受 agent 级重试(不传 `stop_after`:子运行靠自身
                             # 预算收敛,主回合的“防跑飞”不该套在它头上)。上游抖动时子运行
                             # 失败会让整个委派失败 —— 没有任何理由只让主回合重试。
@@ -1520,6 +1542,14 @@ class QiRuntime:
                 d = dict(e)
                 d.pop("type", None); d.pop("ts", None); d.pop("agent_id", None)
                 out.append(chat_message_from_dict(d))
+            elif kind == "tool" and has_image(e.get("blocks")):
+                # qi 里工具结果默认**不进跨轮上下文**(`docs/session-format.md`),
+                # 因为文本结果能重新读、重跑。**图片不能**:它无法用文本重建,
+                # 若也跟着丢,模型读完截图下一轮就彻底忘了那里有张图 —— 用户会觉得
+                # “我明明给它看过”。所以开一个最小例外:只带图的那一条进门。
+                # 形状与 pi 一致 —— 工具结果转成一条 user 消息(附文本说明),
+                # 不用 tool 角色:那需要配对的 tool_call_id,而这里早已过了那一轮。
+                out.append(image_context_message(e))
         return out if last_compaction is not None else out[-40:]
 
     # ── 上下文压缩(pi 的 /compact + 自动压缩)──
@@ -1918,10 +1948,16 @@ class QiRuntime:
 
     @staticmethod
     def first_user_text(session: Session) -> str:
-        """当前分支上第一条用户消息(没有就空串)。命名拿它当输入。"""
+        """当前分支上第一条用户消息的**文本部分**(没有就空串)。命名拿它当输入。
+
+        用 `text_of_content` 而不是 `str(content)`:用户消息现在可以是块列表
+        (文本 + 图),`str()` 会把它变成 Python repr —— 拿一屏 base64 去命名会话。
+        """
         for entry in session.branch():
             if entry.get("type") == "message" and entry.get("role") == "user":
-                return str(entry.get("content") or "")
+                text = text_of_content(entry.get("content"))
+                if text.strip():
+                    return text
         return ""
 
     async def _apply_title(self, session: Session, task: asyncio.Task[str | None]) -> None:
@@ -2002,11 +2038,19 @@ class QiRuntime:
             encoded = json.dumps(details, ensure_ascii=False)
             if len(encoded) > MAX_TOOL_DETAILS_CHARS:
                 details = {"_truncated": True, "_full_chars": len(encoded)}
-        self.sessions.append(session, {
+        entry = {
             "type": "tool", "agent": agent, "tool": event.tool,
             "args": (pending or {}).get("args", {}),
             "status": data.get("status"), "duration_ms": data.get("duration_ms"),
             "exit_code": data.get("exit_code"), "error": data.get("error"),
             "details": details,
             "result": result,
-        })
+        }
+        # 工具给出的多段内容(目前只有图片)原样落盘,**不截断**:一段 base64 截掉一半
+        # 就是个坏图,而解码失败的报错会指向 provider,极难排查。要么整块留,要么不留。
+        # 为什么必须落:图**无法用文本重建**。只落 `result` 的话,重开会话就再也看不到
+        # 那张图 —— 而当时 TUI 里明明显示过,会话文件与用户所见对不上。
+        blocks = data.get("blocks")
+        if blocks:
+            entry["blocks"] = blocks
+        self.sessions.append(session, entry)

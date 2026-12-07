@@ -36,3 +36,6 @@ extensions/qi-lab/ui/dist/
 web/.vitest/
 extensions/qi-web/ui/.vitest/
 extensions/qi-lab/ui/.vitest/
+
+# macOS
+.DS_Store

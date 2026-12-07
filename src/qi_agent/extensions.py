@@ -181,6 +181,18 @@ def _coerce_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _input_of(resolved: Any) -> list[str]:
+    """`ResolvedModel.input` 的安全读取;缺字段(测试替身)当 `["text"]`。
+
+    为什么不 `getattr(resolved, "input") or [...]`:`input` 可能是空 list(表示
+    “什么都没声明”),那种情况也该当成只看文本,而不是当成“没限制”。
+    """
+    raw = getattr(resolved, "input", None)
+    if isinstance(raw, list) and raw:
+        return [str(x) for x in raw]
+    return ["text"]
+
+
 def _adapt_execute(fn: Any) -> ToolExecutor:
     """pi 的 execute 是 `(toolCallId, params, signal, onUpdate, ctx)`,qi 是 `(args, ctx)`。
 
@@ -1067,10 +1079,12 @@ class ModelView(str):
     reasoning: bool
     context_window: int
     max_tokens: int
+    input: list[str]
 
     def __new__(cls, provider: str, model_id: str, *, api: str = "",
                 base_url: str | None = None, reasoning: bool = False,
-                context_window: int = 0, max_tokens: int = 0, name: str = "") -> "ModelView":
+                context_window: int = 0, max_tokens: int = 0, name: str = "",
+                input: list[str] | None = None) -> "ModelView":
         obj = super().__new__(cls, f"{provider}/{model_id}")
         obj.provider = provider
         obj.id = model_id                       # pi 的 `model.id`
@@ -1080,6 +1094,7 @@ class ModelView(str):
         obj.reasoning = reasoning
         obj.context_window = context_window
         obj.max_tokens = max_tokens
+        obj.input = list(input) if input else ["text"]
         return obj
 
     @classmethod
@@ -1095,7 +1110,8 @@ class ModelView(str):
                    reasoning=bool(getattr(resolved, "reasoning", False)),
                    context_window=_coerce_int(getattr(resolved, "context_window", 0)),
                    max_tokens=_coerce_int(getattr(resolved, "max_tokens", 0)),
-                   name=str(getattr(entry, "name", "") or ""))
+                   name=str(getattr(entry, "name", "") or ""),
+                   input=_input_of(resolved))
 
     # ── pi 的字段名(驼峰)──
     @property
@@ -1113,6 +1129,11 @@ class ModelView(str):
     @property
     def baseUrl(self) -> str | None:             # noqa: N802
         return self.base_url
+
+    @property
+    def supportsImage(self) -> bool:             # noqa: N802
+        """pi 的 `model.input.includes("image")`,写成属性方便扩展直接判。"""
+        return "image" in {str(x).strip().lower() for x in self.input}
 
     @property
     def label(self) -> str:

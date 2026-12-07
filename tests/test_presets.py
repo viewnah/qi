@@ -569,14 +569,14 @@ def test_opencode_seeds_use_ids_from_the_vendors_live_catalog(name, expected_ids
 def test_every_preset_model_carries_both_numbers():
     """每个预置模型都带 `contextWindow` 与 `maxTokens`(用户要求:预置模型要有这两个数)。
 
-    `api` / `baseUrl` 是**可选的模型级覆盖**(见 opencode)—— 有就写、没有就不写,
-    不让条目比需要的大。
+    `api` / `baseUrl` / `input` 是**可选的模型级覆盖**(见 opencode、多模态)—— 有就写、
+    没有就不写,不让条目比需要的大。
     """
     for preset in PRESETS.values():
         for model in preset.models:
             entry = model_entry(model)
             assert {"id", "contextWindow", "maxTokens"} <= set(entry), (preset.provider, entry)
-            assert set(entry) <= {"id", "contextWindow", "maxTokens", "api", "baseUrl"}, \
+            assert set(entry) <= {"id", "contextWindow", "maxTokens", "api", "baseUrl", "input"}, \
                 (preset.provider, entry)
             assert entry.get("api") == model.api, entry
             assert entry.get("baseUrl") == model.base_url, entry

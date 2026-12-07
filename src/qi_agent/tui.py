@@ -403,6 +403,45 @@ def _as_float(value: object) -> float:
         return 0.0
 
 
+def _replay_text(content: Any) -> str:
+    """会话 entry 的多段 `content` → 回放用的纯文本。
+
+    为什么不直接 `str(content)`:list 型内容会被 str() 成 **Python repr** ——
+    回放里会看到 `[{'type': 'text', ...}, {'type': 'image', 'data': 'iVBORw0KG...'}]`,
+    而 base64 会铺满一屏。图降级成一行占位。
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return "" if content is None else str(content)
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            if item.get("type") == "image":
+                parts.append(_image_line(item))
+            elif isinstance(item.get("text"), str):
+                parts.append(item["text"])
+    return "\n".join(parts)
+
+
+def _image_line(block: dict) -> str:
+    """一张图的**终端占位**一行。"""
+    mime = str(block.get("mimeType") or "image")
+    if block.get("width") and block.get("height"):
+        return f"[图片 {block['width']}x{block['height']} {mime}]"
+    return f"[图片 {mime}]"
+
+
+def _image_caption(blocks: Any) -> str:
+    """工具结果里的图在回放中的占位(多张就多行)。"""
+    if not isinstance(blocks, list):
+        return ""
+    return "\n".join(_image_line(b) for b in blocks
+                     if isinstance(b, dict) and b.get("type") == "image")
+
+
 def _fmt_args(args: dict) -> str:
     """兜底:把未知工具的 args 压成一行 `k=v k=v`。"""
     parts = []
@@ -4980,7 +5019,7 @@ class QiTui(App):
             return
         title = f"{session.display_label} @fork" if session.display_label else "fork"
         forked = self._session_store().fork_at(session, entry.get("parentId"), title=title)
-        text = str(entry.get("content") or "")
+        text = _replay_text(entry.get("content"))
         self._switch_session(forked, note=f"已 fork 出新会话 {forked.id}(那条消息已放回编辑器)")
         editor = self.query_one("#editor", TextArea)
         editor.load_text(text)
@@ -5205,11 +5244,11 @@ class QiTui(App):
                     self._append(widget)
                     continue
             if kind == "message" and entry.get("role") == "user":
-                self._append(UserMessage(self._transform_markdown(str(entry.get("content") or "")),
+                self._append(UserMessage(self._transform_markdown(_replay_text(entry.get("content"))),
                                          renderer, self._palette))
             elif kind == "message" and entry.get("role") == "assistant":
                 message = AssistantMessage(self._palette, self._output_pad)
-                message.set_text(self._transform_markdown(str(entry.get("content") or "")), renderer)
+                message.set_text(self._transform_markdown(_replay_text(entry.get("content"))), renderer)
                 self._append(message)
             elif kind == "custom" and entry.get("custom_type") == "assistant_narration":
                 message = AssistantMessage(self._palette, self._output_pad)
@@ -5222,6 +5261,9 @@ class QiTui(App):
                 name = str(entry.get("tool") or "?")
                 status = "ok" if entry.get("status") == "ok" else "error"
                 result = str(entry.get("result") or "")
+                images = _image_caption(entry.get("blocks"))
+                if images:
+                    result = f"{result}\n{images}" if result else images
                 block = self._tool_block(name, entry.get("args") or {}, state=status)
                 widget = self._tool_result_widget(name, result)
                 if widget is not None and isinstance(block, ExtensionToolBlock):

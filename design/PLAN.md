@@ -30,6 +30,7 @@
 │   ├── registry.py             # ToolCatalog / 扩展能力注册表
 │   ├── session.py              # JSONL 会话读写 + 分支树
 │   ├── compaction.py           # 上下文压缩
+│   ├── media.py                # 图片嗅探/缩放/转格式(多模态,见 design/multimodal.md)
 │   ├── llm.py                  # LLMClient(litellm)+ model registry
 │   ├── models.py               # 核心数据模型:Message / 事件 / 工具结果
 │   ├── settings.py             # settings.json(分层深合并)

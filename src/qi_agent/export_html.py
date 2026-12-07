@@ -28,6 +28,9 @@ h1 { font-size: 1.1rem; margin: 0 0 .25rem; }
 .tool { border-color: #b3a894; color: #554e46; font-family: ui-monospace, monospace;
   font-size: .85rem; }
 .note { color: #6b635a; font-style: italic; }
+img.shot { display: block; max-width: 100%; height: auto; margin: .4rem 0;
+  border: 1px solid #d8d2c8; border-radius: 4px; }
+.imgmeta { color: #6b635a; font-size: .75rem; }
 .role { display: block; font-size: .7rem; letter-spacing: .06em; text-transform: uppercase;
   color: #8a7f6d; margin-bottom: .2rem; }"""
 
@@ -53,6 +56,31 @@ def _text_of(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+def _images_of(blocks: Any) -> list[str]:
+    """多段内容里的图像块 → `<img src="data:…">`(data URI,保持单文件自包含)。
+
+    为什么内联成 data URI 而不是链接到旁边的文件:导出的 HTML 是拿来**分享**的
+    (见模块文档),一落地就散成两个文件的话,收件人只会拿到一堆碎图。代价是文件
+    变大 —— 但图片本来就是这份内容的主体,不能压。
+    """
+    if not isinstance(blocks, list):
+        return []
+    out: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        data = block.get("data")
+        if not isinstance(data, str) or not data:
+            continue
+        mime = str(block.get("mimeType") or "image/png")
+        size = ""
+        if block.get("width") and block.get("height"):
+            size = f' {block.get("width")}x{block.get("height")}'
+        alt = html.escape(f"图片{size}")
+        out.append(f'<img class="shot" alt="{alt}" src="data:{html.escape(mime)};base64,{data}">')
+    return out
+
+
 def render_session_html(session: Any, *, title: str | None = None) -> str:
     """把会话的**当前分支**渲染成一个自包含 HTML 字符串。"""
     heading = title or getattr(session, "title", "") or "会话"
@@ -65,12 +93,22 @@ def render_session_html(session: Any, *, title: str | None = None) -> str:
         if kind == "message":
             role = str(entry.get("role") or "assistant")
             body = _text_of(entry.get("content"))
-            if not body.strip():
+            images = _images_of(entry.get("content"))
+            if not body.strip() and not images:
                 continue
             label = _ROLE_LABEL.get(role, role)
             rows.append(f'<div class="turn {html.escape(role)}">'
                         f'<span class="role">{html.escape(label)}</span>'
-                        f'{html.escape(body)}</div>')
+                        + (html.escape(body) if body.strip() else "")
+                        + "".join(images) + "</div>")
+        elif kind == "tool":
+            images = _images_of(entry.get("blocks"))
+            if not images:
+                continue        # 纯文本工具结果不导:HTML 导出只讲「对话」
+            label = str(entry.get("tool") or "tool")
+            rows.append('<div class="turn tool">'
+                        f'<span class="role">工具 · {html.escape(label)}</span>'
+                        + "".join(images) + "</div>")
         elif kind in ("compaction", "branch_summary"):
             summary = _text_of(entry.get("summary"))
             who = "上下文压缩" if kind == "compaction" else "分支摘要"

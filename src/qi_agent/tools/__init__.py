@@ -17,6 +17,7 @@ from typing import Any
 
 from ..abort import AbortSignal
 from ..extensions import ExtensionUi, Tool, ToolError, register_tool
+from ..media import detect_image_mime, process_image
 from ..models import TOOL_ERROR, TOOL_OK, ToolOutcome
 from .shell import (
     POWERSHELL_UTF8_PREFIX,
@@ -59,6 +60,17 @@ class ToolContext:
     #: 会把它并进子进程环境(pi 的 `exposeSessionEnvironment`)。它同时是 agent
     #: **自查当前模型**的唯一通道 —— 换模型是界面状态,不进对话上下文(见 docs/environment-variables.md)。
     session_env: dict[str, str] = field(default_factory=dict)
+    #: 当前模型的输入能力(pi 的 `ctx.model.input`):`["text"]` 或 `["text", "image"]`。
+    #:
+    #: 工具靠它决定“能不能把图交给模型”。内置 `read` 用它:不含 `image` 就只回文本,
+    #: 不要去发一张注定 400 的图。扩展工具同样可以用 —— 这是它们**不需要读到宿主
+    #: 内部模型对象**就能做出正确决定的通道(与 `session_env` 同一个理由)。
+    model_input: list[str] = field(default_factory=lambda: ["text"])
+
+    @property
+    def supports_image(self) -> bool:
+        """这个模型能不能看图(`"image" in ctx.model_input` 的糖)。"""
+        return "image" in {str(x).strip().lower() for x in self.model_input}
 
     def guard(self, p: str | Path) -> Path:
         """路径必须落在 workdir 内(防越界,对齐 hikqin validate_path 思想)。"""
@@ -93,7 +105,12 @@ def _num_arg(args: dict, key: str, cast, default):
 
 # ── read ─────────────────────────────────────────────
 
-async def _read(args: dict, ctx: ToolContext) -> str:
+MAX_IMAGE_FILE_BYTES = 64 * 1024 * 1024
+#: 嗅探文件头读多少字节。SVG 是文本,magic 可能藏在注释/DOCTYPE 后面,所以给到 1KB。
+_SNIFF_BYTES = 1024
+
+
+async def _read(args: dict, ctx: ToolContext) -> str | ToolOutcome:
     path = ctx.guard(str(args["path"]))
     if path.is_dir():
         raise ToolError(f"{path} 是目录")
@@ -101,6 +118,14 @@ async def _read(args: dict, ctx: ToolContext) -> str:
         raise ToolError(f"文件不存在: {path}")
     start = _num_arg(args, "start_line", int, 1)
     end = _num_arg(args, "end_line", int, 0)
+
+    # 先按**字节**判是不是图片。为什么不能先 read_text 再判断:一张 PNG 用 UTF-8
+    # 读出来是一团替换字符,`.splitlines()` 还会把它切成万来行“文本” —— 模型看到的
+    # 是一屏乱码,而真正的信息(那张图)已经丢了。
+    image_outcome = _read_image(path, start, end)
+    if image_outcome is not None:
+        return image_outcome
+
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     total = len(lines)
     if end <= 0:
@@ -113,6 +138,50 @@ async def _read(args: dict, ctx: ToolContext) -> str:
         shown = shown[:MAX_FILE_CHARS] + "\n…(内容过长已截断)"
     head = f"# {path} (行 {start}-{min(end,total)}/{total})"
     return _truncate(head + "\n" + shown, limit=MAX_RESULT)
+
+
+def _read_image(path: Path, start: int, end: int) -> ToolOutcome | None:
+    """是图片就返回带图的 `ToolOutcome`;不是图片返回 None(交给文本分支)。
+
+    对齐 pi 的 `read`(dist/core/tools/read.js:200-235):文本说明 + 一个 image 块。
+    文本说明里带**转格式、缩过多少**这类模型需要知道的事 —— 不然它会以为图里的小字
+    还是原分辨率下的大小,按缩略图坐标去找东西就会偏移。
+
+    行范围参数对图片无意义:给了就当没给,而不是报错(模型常照着文本的习惯顺手带上)。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size == 0 or size > MAX_IMAGE_FILE_BYTES:
+        return None                     # 空文件/超大文件照文本分支走(报错也一样)
+    try:
+        # 先只读文件头。文本文件占绝大多数,为嗅探把整个文件读进内存(本仓库里
+        # 有的是几 MB 的 JSONL / 日志)是纯粹的浪费 —— 能不能看图,前 1KB 就定了。
+        with path.open("rb") as fh:
+            head = fh.read(_SNIFF_BYTES)
+            mime = detect_image_mime(head)
+            if mime is None:
+                return None
+            raw = head + fh.read()
+    except OSError:
+        return None
+
+    processed = process_image(raw, mime)
+    if not processed.ok:
+        # **不抛异常**:工具没坏,是这张图送不进去。把原因交给模型,它才能换个
+        # 办法(比如让用户裁一下),而不是以为 read 坏了。
+        return ToolOutcome(
+            status=TOOL_ERROR, error="image_unusable",
+            result=f"# {path}\n读取图片失败 [{mime}] {processed.message}")
+
+    note = f"# {path} [image: {processed.mime_type}, {processed.width}x{processed.height}]"
+    hints = processed.hints()
+    if hints:
+        note += "\n" + "\n".join(hints)
+    if start > 1 or end:
+        note += "\n(图片不按行裁剪:start_line/end_line 被忽略)"
+    return ToolOutcome(status=TOOL_OK, result=note, blocks=[processed.block()])
 
 
 # ── ls ───────────────────────────────────────────────
@@ -307,12 +376,13 @@ def register_builtin_tools(catalog) -> None:
         register_tool(catalog, tool, source="builtin", path=f"<builtin:{tool.name}>",
                       scope="temporary", origin="top-level")
 
-    add(Tool("read", "读取文件内容,支持行范围。路径相对会话目录。", _schema(
+    add(Tool("read", "读取文件内容,支持行范围。图片文件直接交给模型看。路径相对会话目录。", _schema(
         {"path": {"type": "string", "description": "文件路径"},
          "start_line": {"type": "integer"},
          "end_line": {"type": "integer"}}, ["path"]), _read,
-        prompt_snippet="读取文件(可给行范围)",
-        prompt_guidelines=["用 read 读文件,不要用 bash 的 cat/sed/head/tail 代替(带行号且省 token)。"]))
+        prompt_snippet="读取文件(可给行范围;图片会直接显示)",
+        prompt_guidelines=["用 read 读文件,不要用 bash 的 cat/sed/head/tail 代替(带行号且省 token)。",
+                           "截图/图片用 read 直接看;过大的图会被自动缩小,说明行会告诉你缩放比例。"]))
     add(Tool("ls", "列出目录内容(前缀 d=目录/f=文件)。", _schema(
         {"path": {"type": "string"}}), _ls,
         prompt_snippet="列出目录内容"))

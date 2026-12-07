@@ -49,6 +49,16 @@ class ToolOutcome:
 
     status: str = TOOL_OK               # ok | error
     result: str = ""                    # 模型可见文本
+    #: 模型可见的**多段内容**(文本 + 图)。None = 就用 `result` 那句字符串。
+    #:
+    #: 为什么需要它:工具是产生图像的天然位置(读截图、浏览器截图、MCP 返回 image
+    #: content),而 OpenAI 兼容协议的 `role="tool"` 只收文本。于是块在这里先存下,
+    #: 到请求边界(`llm.build_provider_messages()`)再按 pi 的做法拆成
+    #: `tool(文本)` + `user(附图)`。
+    #:
+    #: `result` 与 `blocks` **不是二选一**:`result` 永远是给人/给旧消费者看的文本,
+    #: `blocks` 是给模型看的多段内容。落盘、事件、终端渲染都仍用 `result`。
+    blocks: list[dict] | None = None
     duration_ms: int = 0
     exit_code: int | None = None        # 仅进程型工具有意义
     error: str | None = None            # 机器可读原因: unknown_tool|tool_error|exception|timeout|denied

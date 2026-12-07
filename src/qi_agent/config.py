@@ -123,6 +123,9 @@ class ResolvedModel:
     reasoning: bool
     context_window: int
     max_tokens: int
+    #: 这个模型**看得懂什么**(pi 的 `model.input`):`["text"]` 或 `["text", "image"]`。
+    #: 写在 models.json 的模型条目上;不写就是 `["text"]` —— 宁可不发图也不发出去等 400。
+    input: list[str] = field(default_factory=lambda: ["text"])
     entry: ModelEntry | None = None
     #: 配置的自定义请求头(provider 层 < 模型层,后者赢);值语法与 apiKey 相同
     #: (字面量 / `$ENV` / `!command`),在请求前由 llm 解析。不含内置头 ——
@@ -132,6 +135,15 @@ class ResolvedModel:
     @property
     def label(self) -> str:
         return f"{self.provider}/{self.model}"
+
+    @property
+    def supports_image(self) -> bool:
+        """这个模型能直接看图吗?(pi 的 `model.input.includes("image")`)
+
+        判据是**声明的** `input`,不是靠模型名猜 —— 猜错的两个方向都难看:猜成能看
+        就是一轮 400,猜成不能看就是模型凭空少了一只手。
+        """
+        return "image" in {str(x).strip().lower() for x in (self.input or [])}
 
 
 def deep_merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -384,6 +396,7 @@ def resolve_model(cfg: QiConfig, provider: str, model: str) -> ResolvedModel:
         reasoning=entry.reasoning if entry else False,
         context_window=entry.contextWindow if entry else DEFAULT_CONTEXT_WINDOW,
         max_tokens=entry.maxTokens if entry else DEFAULT_MAX_TOKENS,
+        input=list(entry.input) if entry else ["text"],
         entry=entry,
         headers=merge_headers(prov.headers if prov else None,
                               entry.headers if entry else None),

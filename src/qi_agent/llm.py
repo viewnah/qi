@@ -25,14 +25,170 @@ class ToolCallOut:
     args: dict
 
 
+#: 多段内容的块形状(pi 的 `TextContent` / `ImageContent`)。
+#:
+#: 图像块采取 **pi 的内联形态**:`{"type": "image", "data": <base64>, "mimeType": ...}`。
+#: 字节就存在会话 JSONL 里,不做内容寻址 —— 这样 `--export` 出来的一个文件就是全部,
+#: 不会出现“会话还在、图没了”的悬空引用。代价是同一张图读两次会存两份(pi 同款取舍)。
+#:
+#: 为什么存**内部形状**而不是直接存 OpenAI 的 `image_url`:`to_dict()` 是唯一的协议边界,
+#: 形状在这里换一次,会话文件就与 provider 解耦(将来要换 `input_image`、要加 `detail`
+#: 都不用动存量会话)。
+ContentBlock = dict[str, Any]
+
+#: 图像块送不出去时的占位前缀。模型看见它就知道“这里有张图,但我看不了”——
+#: 比静默丢块好:静默丢会让模型以为自己读了个空文件。
+#: 措辞对齐 dsh 的 `textOnlyImageText()`。
+_IMAGE_OMITTED = "[image omitted because this model accepts text only]"
+
+#: 块本身坏了(没有 `data` / 不是 base64)—— 与「模型看不懂」是两个不同的原因,
+#: 该说得不一样:前者是数据问题(工具/扩展写坏了),后者是模型能力问题。
+_IMAGE_BROKEN = "[image omitted: block has no data]"
+
+
+def build_provider_messages(messages: list[ChatMessage], *,
+                            supports_image: bool) -> list[dict]:
+    """内部消息 → provider 的 messages 数组(litellm / OpenAI 形状)。
+
+    两件事在这里做,且只有这里做:
+
+    1. **图像块投影**:内部 ``{"type":"image","data":...}`` → ``{"type":"image_url",
+       "image_url":{"url":"data:..."}}``;模型看不看图都出同一个函数,不看图时
+       降级成占位文本。
+
+    2. **tool 角色带图时拆成 tool + user**:OpenAI 兼容协议里 ``role="tool"`` 的 content
+       只能是字符串/纯文本,塞 ``image_url`` 会 400;而 ``role="user"`` 接图。于是把
+       图像搬到紧随其后的一条 user 消息里 —— 这正是 pi ``convertMessages`` 的做法:
+
+       ``assistant(tool_calls)`` → ``tool("Read image file ...")`` →
+       ``user([{text:"Attached image(s) from tool result:"}, {image_url}])``
+
+    连续的多条 tool 消息(模型一轮并发调多个工具)**合并成一条 user 附图**,
+    而不是每条各发一个 user —— 少几条消息,也少几句重复说明。
+    """
+    out: list[dict] = []
+    i = 0
+    total = len(messages)
+    while i < total:
+        msg = messages[i]
+        if msg.role != "tool":
+            d: dict = {"role": msg.role,
+                       "content": _project_content(msg.content,
+                                                   supports_image=supports_image)}
+            if msg.tool_calls:
+                d["tool_calls"] = [
+                    {"id": c.id, "type": "function",
+                     "function": {"name": c.name,
+                                  "arguments": json.dumps(c.args, ensure_ascii=False)}}
+                    for c in msg.tool_calls
+                ]
+            if msg.tool_call_id:
+                d["tool_call_id"] = msg.tool_call_id
+            out.append(d)
+            i += 1
+            continue
+
+        # ── 一段连续的 tool 消息 ──
+        images: list[ContentBlock] = []
+        j = i
+        while j < total and messages[j].role == "tool":
+            tool_msg = messages[j]
+            text_part = text_of_content(tool_msg.content)
+            blocks = ([] if isinstance(tool_msg.content, str) else tool_msg.content)
+            has_image = any(isinstance(b, dict) and b.get("type") == "image"
+                            for b in blocks)
+            # 只有图没文本时给一句说明:有些 provider 不接受空 content。
+            # 但**模型不看图时不能说 “see attached image”** —— 它并不会收到图,
+            # 那句会让它去找一个永远不存在的附件。说清楚是档位问题。
+            if has_image:
+                fallback = "(see attached image)" if supports_image else _IMAGE_OMITTED
+            else:
+                fallback = "(no tool output)"
+            out.append({"role": "tool",
+                        "tool_call_id": tool_msg.tool_call_id or "",
+                        "content": text_part.strip() or fallback})
+            if has_image and supports_image:
+                images.extend(b for b in blocks
+                              if isinstance(b, dict) and b.get("type") == "image")
+            j += 1
+        if images:
+            attached: list[ContentBlock] = [
+                {"type": "text", "text": "Attached image(s) from tool result:"}]
+            for block in images:
+                url = _image_url_of(block)
+                if url is not None:
+                    attached.append({"type": "image_url", "image_url": {"url": url}})
+            if len(attached) > 1:
+                out.append({"role": "user", "content": attached})
+        i = j
+    return out
+
+
+def text_of_content(content: str | list[ContentBlock]) -> str:
+    """取文本部分(丢掉图像块)。落盘摘要、搜索、token 估算都用它。"""
+    if isinstance(content, str):
+        return content
+    parts = [str(b.get("text") or "") for b in content
+             if isinstance(b, dict) and b.get("type") == "text"]
+    return "\n".join(p for p in parts if p)
+
+
+def _image_url_of(block: ContentBlock) -> str | None:
+    """图像块 → `data:` URL;形状不全就返回 None(调用方降级成文本)。"""
+    data = block.get("data")
+    if isinstance(data, str) and data:
+        return f"data:{block.get('mimeType') or 'image/png'};base64,{data}"
+    return None
+
+
+def _project_content(content: str | list[ContentBlock], *,
+                     supports_image: bool) -> str | list[ContentBlock]:
+    """内部块 → 请求形状(`build_provider_messages()` 用):图像块换成 OpenAI 的 `image_url`。
+
+    模型看不了图时**不删块**,把图换成一行可解释的占位文本 —— 内容层不降级、
+    只有渲染层降级(见 design/multimodal.md 的原则 ①)。
+    """
+    if isinstance(content, str):
+        return content
+    out: list[ContentBlock] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") != "image":
+            out.append(block)
+            continue
+        url = _image_url_of(block)
+        if url is None:
+            out.append({"type": "text", "text": _IMAGE_BROKEN})
+            continue
+        if not supports_image:
+            out.append({"type": "text", "text": _IMAGE_OMITTED})
+            continue
+        out.append({"type": "image_url", "image_url": {"url": url}})
+    # 只剩空文本块就和空串等价:让调用方走“没内容”的判断,不发空 content 数组。
+    if all(b.get("type") == "text" and not b.get("text") for b in out):
+        return ""
+    return out
+
+
 @dataclass
 class ChatMessage:
     role: str                    # system|user|assistant|tool
-    content: str = ""
+    #: 文本 = 纯字符串;**多段内容**(文本 + 图)是块列表。
+    content: str | list[ContentBlock] = ""
     tool_calls: list[ToolCallOut] = field(default_factory=list)
     tool_call_id: str | None = None
 
+    @property
+    def text(self) -> str:
+        """文本部分(只读视图):日志、摘要、诊断都该用它,别直接 `str(content)`。"""
+        return text_of_content(self.content)
+
     def to_dict(self) -> dict:
+        """**内部/事件**形状(块原样透传,不投影成 provider 形状)。
+
+        请求形状走 `build_provider_messages()` —— 那里才需要知道模型看不看得懂图。
+        """
         d: dict = {"role": self.role, "content": self.content}
         if self.tool_calls:
             d["tool_calls"] = [
@@ -470,6 +626,15 @@ class LiteLLMClient:
     def ready(self) -> bool:
         return self._resolved.ok
 
+    @property
+    def supports_image(self) -> bool:
+        """这个模型的输入能不能带图(定义在 `ResolvedModel`,见 config.py)。
+
+        第三方/测试替身的 spec 可能没有这个字段 —— 那种情况下按「不能」处理:
+        发一张图给看不懂的模型会直接 400,一轮全挂;而文本只会少一只眼睛。
+        """
+        return bool(getattr(self.spec, "supports_image", False))
+
     # ── provider 事件的三个接线点 ──
     def _ctx(self) -> Any:
         return self._extension_ctx(None) if callable(self._extension_ctx) else None
@@ -558,7 +723,10 @@ class LiteLLMClient:
                 f"重新登录(如 `qi auth login {self.spec.provider}`)或修正该来源。")
         kwargs: dict = {
             "model": self.model_name,
-            "messages": [m.to_dict() for m in messages],
+            # 多模态:图块在这里投影成 OpenAI 的 `image_url`(tool 角色带图会拆成 tool+user)。
+            # 能力闸门用的是**这个模型声明的** `input` —— 不看图就只发占位文本,不发图等 400。
+            "messages": build_provider_messages(
+                messages, supports_image=self.supports_image),
         }
         if tools:
             kwargs["tools"] = tools
@@ -789,8 +957,16 @@ class LiteLLMClient:
 
 
 def chat_message_from_dict(d: dict) -> ChatMessage:
-    """从会话 JSONL 反序列化(与 ChatMessage.to_dict 对应)。"""
-    msg = ChatMessage(role=str(d.get("role", "user")), content=str(d.get("content", "")))
+    """从会话 JSONL 反序列化(与 `ChatMessage.to_dict` 对应)。
+
+    `content` **原样保留**:多模态消息的 content 是块数组,`str(...)` 会把它变成
+    `"[{'type': 'image'...}]"` 这种没人认得的东西 —— 图就静默丢了。
+    旧会话里 content 全是字符串,过了这里也不变。
+    """
+    content = d.get("content", "")
+    if not isinstance(content, (str, list)):
+        content = "" if content is None else str(content)
+    msg = ChatMessage(role=str(d.get("role", "user")), content=content)
     if d.get("tool_call_id"):
         msg.tool_call_id = d["tool_call_id"]
     for tc in d.get("tool_calls") or []:

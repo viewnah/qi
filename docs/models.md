@@ -85,9 +85,39 @@ qi 通过 litellm 调各家模型。provider 与模型定义都在 `models.json`
 | `models[].reasoning` | | `false` | 是否支持扩展思考(决定要不要下发 `reasoning_effort`) |
 | `models[].contextWindow` | | `128000` | 上下文窗口 token(自动压缩的阈值基于它) |
 | `models[].maxTokens` | | `16384` | 最大输出 token(作为请求的 `max_tokens` 上限) |
-| `models[].input` | | `["text"]` | 输入类型 |
+| `models[].input` | | `["text"]` | 输入类型:`["text"]` 或 `["text", "image"]`(多模态,见下) |
 
 模型条目可缺省,`resolve_model()` 会用 provider 默认 + 内置默认补齐。
+
+### 多模态:`input` 里写不写 `"image"`
+
+写了 `"image"` 的模型才会**真的收到图片**:`read` 读到 png/jpeg/gif/webp 时,工具结果里带一个
+图像块,请求装配时投影成 `image_url` 的 data URL。没写这行的模型收到图**不会报错** ——
+块会被换成占位文本 `[image omitted because this model accepts text only]`。
+
+这个字段是**能力声明**,qi 不会去探测:模型收不收图只能由你(或预置表)声明。宁可漏标也别多标:
+
+- 多标一个 → 每次带图请求都被 provider 打回,**报错在 provider 侧**,和“图太大”的报错混在一起很难分辨;
+- 少标一个 → 模型少看一眼图,你随时可以自己在 `models.json` 里补上。
+
+所以内置预置表里只标注**厂商文档明确写了支持图像输入**的模型,其余一律不给 `input` 行。
+
+### 转载进去的图会自动缩放
+
+provider 内联图片有硬上限(单张 base64 ~5MB 级别),4K 全屏截图常超。qi 的策略是**进入请求前**
+就归一化(`src/qi_agent/media.py`):最长边超过 2000px 就缩、`max_bytes` 压到 4.5MB,并按需要
+在 PNG/JPEG 之间转换、按 EXIF 方向转正。**为什么必须在进上下文前做**:一张超限的图会让
+provider **拒绝整段会话**,不只是那一轮 —— 一旦落进历史,之后每一轮都失败。
+
+缩放/转格式需要 Pillow(可选依赖):
+
+```bash
+pip install 'qi-coding-agent[image]'
+```
+
+不装也能用:限内的图原样内联,超限的会返回一条“格式 XXX,尺寸 WxH,大小 N MB,...”的错误说明
+告诉你装它。图片说明行里会带 `[Image: original WxH, displayed at wxh. Multiply coordinates by s ...]`
+—— 模型按缩略图估坐标时会用到。
 
 **模型级覆盖链**:`models[].api` / `models[].baseUrl` / `models[].headers` 一旦写了就**覆盖**
 provider 级的同名字段(provider 级从此只是**默认值**)。同一批模型走不同 API 形态时就靠它:

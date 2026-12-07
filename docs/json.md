@@ -45,7 +45,7 @@ qi --mode json "总结这个仓库" | jq -r 'select(.kind=="text") | .text'
 | `thinking_delta` | 思维链增量 | — |
 | `assistant_message` | 每轮 LLM 回复完成一次 | `{"step": int, "tool_calls": [名字]}` |
 | `tool_start` | 工具调用前 | `{"args": {…}}` |
-| `tool_end` | 工具调用后 | `{"status": "ok"\|"error", "duration_ms": int, "exit_code": int\|null, "error": str\|null}` |
+| `tool_end` | 工具调用后 | `{"status": "ok"\|"error", "duration_ms": int, "exit_code": int\|null, "error": str\|null, "blocks": [块]\|null}` |
 | `text` | 本回合**最终回答**(整段) | — |
 | `agent_end` | 回合结束 | `{"messages": [...], "usage": {…}}` |
 | `error` | 回合内的失败(模型拒答、工具异常等) | — |
@@ -60,6 +60,19 @@ qi --mode json "总结这个仓库" | jq -r 'select(.kind=="text") | .text'
 
 > **扩展之间的事件(`api.events`)不在这条流里。** 那是扩展对扩展的频道,与这里的宿主事件是
 > 两套 API(见 [extensions.md](extensions.md) §5)。
+
+### 工具结果可以带图:看 `data.blocks`,别只看 `text`
+
+`tool_end.text` 是给人看的文本摘要;工具真交出多段内容(目前只有图片)时,完整块在
+`data.blocks` 里(形状同会话文件的 `tool.blocks`,见 [session-format.md](session-format.md) §5.1):
+
+```jsonc
+{"kind": "tool_end", "tool": "read", "text": "# shot.png [image: image/png, 1440x900]",
+ "data": {"status": "ok", "blocks": [
+   {"type": "image", "mimeType": "image/png", "data": "iVBORw0KG…", "width": 1440, "height": 900}]}}
+```
+
+纯文本工具结果是 `"blocks": null`。**别把 `data` 整体 `json.dumps` 落日志** —— 一张图就是几 MB。
 
 ## 3. 两个必须知道的坑
 

@@ -30,6 +30,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+# 看图能力:超过 provider 内联上限的截图(4K 全屏 PNG 常有 8–15MB)需要真的缩放,
+# 这一层用 Pillow。不装也能读**限内的**图 —— 只是大的会被拒并提示装它。
+# 为什么不做成必装:core 只需要「把模型/工具说的话转发出去」,图像编解码不是它的事;
+# 而 15MB 的 Pillow wheel 会让不读图的人也付下载与体积的账。
+image = ["pillow>=10"]
 
 [project.urls]
 Homepage = "https://github.com/viewnah/qi"

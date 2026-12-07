@@ -68,6 +68,13 @@ class PresetModel:
     max_output: int
     api: str | None = None
     base_url: str | None = None
+    #: 这个模型看得懂什么(pi 的 `model.input`)。缺省 = 只文本。
+    #:
+    #: **口径比 contextWindow 还严**:只收厂商文档里白纸黑字写了“输入模态含图片”的模型。
+    #: 猜错的方向不对称 —— 少标一个只是模型少一只眼,多标一个就是每次读图都 400,
+    #: 而且报错在 provider 侧、与“图片太大”“格式不支持”混在一起,很难查。
+    #: 查不到就留空,让用户自己在 `models.json` 里加。
+    input: tuple[str, ...] = ("text",)
 
 
 @dataclass(frozen=True)
@@ -102,7 +109,12 @@ PRESETS: dict[str, Preset] = {
         # `deepseek-v4-flash` 是**旧名**(底层已下线,请求被路由到 V4.1-Flash),
         # `deepseek-v4-pro` 仍在但官方计划下线 —— 所以以 `deepseek-flash` 为首选。
         # 觉得跟不上了就 `qi init --refresh deepseek`(以接口为准)。
-        models=(PresetModel("deepseek-flash", 1_000_000, 393_216),
+        #
+        # 视觉:`deepseek-flash` 官方「图像理解」文档给了 `image_url` 用法,能看图;
+        # `deepseek-v4-pro` **是纯文本**(官方「输入模态:文本」)—— 别标它,
+        # 否则每次读图都是一轮 400。
+        models=(PresetModel("deepseek-flash", 1_000_000, 393_216,
+                            input=("text", "image")),
                 PresetModel("deepseek-v4-pro", 1_000_000, 393_216)),
     ),
     # ── 智谱 / Z.ai:国际站(`api.z.ai`)与国内站(`open.bigmodel.cn`)路径一样,
@@ -114,6 +126,9 @@ PRESETS: dict[str, Preset] = {
         base_url="https://api.z.ai/api/paas/v4",
         api_key_env="ZAI_API_KEY",
         # 智谱「模型概览」:旗舰 GLM-5.2(1M / 128K);GLM-4.7 是 200K / 128K
+        #
+        # 视觉:两个都是**纯文本**(官方页写明「输入模态:文本」)。GLM 的看图能力在
+        # 单独的 VLM 系列(`glm-5.3-flash` 等),见 coding 预置。
         models=(PresetModel("glm-5.2", 1_048_576, 131_072),
                 PresetModel("glm-4.7", 202_752, 131_072)),
     ),
@@ -131,8 +146,11 @@ PRESETS: dict[str, Preset] = {
         label="Z.ai 智谱 GLM Coding Plan(国际站)",
         base_url="https://api.z.ai/api/coding/paas/v4",
         api_key_env="ZAI_CODING_API_KEY",
+        # `glm-5.3-flash` 是「GLM-5 系列首个原生多模态模型」(官方页),唯一标 image 的;
+        # `glm-5.3` / `glm-5.3-highspeed` 官方写明「仅支持处理文本模态信息」。
         models=(PresetModel("glm-5.3", 1_000_000, 131_072),          # 默认
-                PresetModel("glm-5.3-flash", 1_000_000, 131_072),
+                PresetModel("glm-5.3-flash", 1_000_000, 131_072,
+                            input=("text", "image")),
                 PresetModel("glm-5.3-highspeed", 1_000_000, 131_072)),
         note="套餐 key **只能**打 `/api/coding/paas/v4`(标准端点用不了,反之亦然);"
              "国内站是 `--preset zai-coding-cn`",
@@ -142,8 +160,11 @@ PRESETS: dict[str, Preset] = {
         label="智谱 GLM Coding Plan(国内站)",
         base_url="https://open.bigmodel.cn/api/coding/paas/v4",
         api_key_env="ZAI_CODING_CN_API_KEY",
+        # `glm-5.3-flash` 是「GLM-5 系列首个原生多模态模型」(官方页),唯一标 image 的;
+        # `glm-5.3` / `glm-5.3-highspeed` 官方写明「仅支持处理文本模态信息」。
         models=(PresetModel("glm-5.3", 1_000_000, 131_072),          # 默认
-                PresetModel("glm-5.3-flash", 1_000_000, 131_072),
+                PresetModel("glm-5.3-flash", 1_000_000, 131_072,
+                            input=("text", "image")),
                 PresetModel("glm-5.3-highspeed", 1_000_000, 131_072)),
         note="套餐 key **只能**打 `/api/coding/paas/v4`;套餐里另有视觉模型 `glm-4.6v`"
              "(128K / 32K),要的话 `qi init --refresh zai-coding-cn` 拉回来;"
@@ -158,9 +179,13 @@ PRESETS: dict[str, Preset] = {
         base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
         api_key_env="QWEN_API_KEY",
         # 百炼模型页(逐个核过):三者都是 上下文 1000000 / 最大输出 131072。
-        models=(PresetModel("qwen3.7-plus", 1_000_000, 131_072),     # 默认
-                PresetModel("qwen3.8-max", 1_000_000, 131_072),
-                PresetModel("qwen3.8-flash", 1_000_000, 131_072)),
+        # 视觉:三者的「输入模态」都是 `Image Text Video`(百炼模型能力表),标 image。
+        models=(PresetModel("qwen3.7-plus", 1_000_000, 131_072,      # 默认
+                            input=("text", "image")),
+                PresetModel("qwen3.8-max", 1_000_000, 131_072,
+                            input=("text", "image")),
+                PresetModel("qwen3.8-flash", 1_000_000, 131_072,
+                            input=("text", "image"))),
     ),
     "qwen-cn": Preset(
         provider="qwen-cn",
@@ -169,9 +194,12 @@ PRESETS: dict[str, Preset] = {
         api_key_env="DASHSCOPE_API_KEY",
         # 官方选型建议:`qwen3.7-plus` 能力与成本均衡、工具调用完整,是编码/Agent 场景的
         # “多面手”(排第一 = 默认);要最强推理用 `qwen3.8-max`,要更省用 `qwen3.8-flash`。
-        models=(PresetModel("qwen3.7-plus", 1_000_000, 131_072),
-                PresetModel("qwen3.8-max", 1_000_000, 131_072),
-                PresetModel("qwen3.8-flash", 1_000_000, 131_072)),
+        models=(PresetModel("qwen3.7-plus", 1_000_000, 131_072,
+                            input=("text", "image")),
+                PresetModel("qwen3.8-max", 1_000_000, 131_072,
+                            input=("text", "image")),
+                PresetModel("qwen3.8-flash", 1_000_000, 131_072,
+                            input=("text", "image"))),
         note="北京地域新账号可能要用工作空间专属域名:"
              "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1;"
              "国际站是 `--preset qwen`(`dashscope-intl.aliyuncs.com`)",
@@ -183,8 +211,10 @@ PRESETS: dict[str, Preset] = {
         api_key_env="QWEN_TOKEN_PLAN_API_KEY",
         # 套餐目录有 20 个模型(2026-10 取自 pi 目录),这里只放 5 个主力;
         # 窗口/输出按 pi 目录逐条抄(接口不返回这两个数)。
-        models=(PresetModel("qwen3.8-max", 1_000_000, 131_072),      # 默认
-                PresetModel("qwen3.7-plus", 1_000_000, 65_536),
+        models=(PresetModel("qwen3.8-max", 1_000_000, 131_072,       # 默认
+                            input=("text", "image")),
+                PresetModel("qwen3.7-plus", 1_000_000, 65_536,
+                            input=("text", "image")),
                 PresetModel("deepseek-v4.1-flash", 1_000_000, 384_000),
                 PresetModel("glm-5.2", 1_000_000, 131_072),
                 PresetModel("kimi-k2.7-code", 262_144, 262_144)),
@@ -197,8 +227,10 @@ PRESETS: dict[str, Preset] = {
         label="阿里云 Token Plan(北京)",
         base_url="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
         api_key_env="QWEN_TOKEN_PLAN_CN_API_KEY",
-        models=(PresetModel("qwen3.8-max", 1_000_000, 131_072),      # 默认
-                PresetModel("qwen3.7-plus", 1_000_000, 65_536),
+        models=(PresetModel("qwen3.8-max", 1_000_000, 131_072,       # 默认
+                            input=("text", "image")),
+                PresetModel("qwen3.7-plus", 1_000_000, 65_536,
+                            input=("text", "image")),
                 PresetModel("deepseek-v4.1-flash", 1_000_000, 384_000),
                 PresetModel("glm-5.2", 1_000_000, 131_072),
                 PresetModel("kimi-k2.7-code", 262_144, 262_144)),
@@ -217,9 +249,13 @@ PRESETS: dict[str, Preset] = {
         # 2026-10-21 10:00 下线**,所以种子只放 v2.6 —— 下线公告:
         # https://mimo.mi.com/docs/zh-CN/quick-start/summary/model
         # `mimo-v2.6-pro-ultraspeed` = pro 的**速度档**,限流是定制服务,同样 1M / 128K。
-        models=(PresetModel("mimo-v2.6-flash", 1_048_576, 131_072),
-                PresetModel("mimo-v2.6-pro", 1_048_576, 131_072),
-                PresetModel("mimo-v2.6-pro-ultraspeed", 1_048_576, 131_072)),
+        # 视觉:MiMo API 文档写明三个模型都接受 图/音/视频 输入,标 image。
+        models=(PresetModel("mimo-v2.6-flash", 1_048_576, 131_072,
+                            input=("text", "image")),
+                PresetModel("mimo-v2.6-pro", 1_048_576, 131_072,
+                            input=("text", "image")),
+                PresetModel("mimo-v2.6-pro-ultraspeed", 1_048_576, 131_072,
+                            input=("text", "image"))),
         note="**Token Plan 的 key(形如 `tp-…`)打这个端点会 401 `Invalid API Key`**"
              " —— 套餐用 `--preset mimo-token-plan-cn`(`https://token-plan-cn.xiaomimimo.com/v1`);"
              "按量付费的 key 形如 `sk-…`,两者不可混用;"
@@ -233,8 +269,10 @@ PRESETS: dict[str, Preset] = {
         label="小米 MiMo Token Plan(国内套餐)",
         base_url="https://token-plan-cn.xiaomimimo.com/v1",
         api_key_env="MIMO_TOKEN_PLAN_CN_API_KEY",
-        models=(PresetModel("mimo-v2.6-flash", 1_048_576, 131_072),
-                PresetModel("mimo-v2.6-pro", 1_048_576, 131_072)),
+        models=(PresetModel("mimo-v2.6-flash", 1_048_576, 131_072,
+                            input=("text", "image")),
+                PresetModel("mimo-v2.6-pro", 1_048_576, 131_072,
+                            input=("text", "image"))),
         note="套餐 key **只能**打这个域名(打到按量付费端点会 401 `Invalid API Key`);"
              "另有区域端点 `token-plan-sgp` / `token-plan-ams`.xiaomimimo.com,换 baseUrl 即可",
     ),
@@ -247,7 +285,9 @@ PRESETS: dict[str, Preset] = {
         api_key_env="MOONSHOT_API_KEY",
         # Kimi 文档:k3 上下文 1M、max_completion_tokens 上限 131072;
         # k2.7-code 上下文 256K、max_tokens 默认 32768
-        models=(PresetModel("kimi-k3", 1_048_576, 131_072),
+        # 视觉:Kimi K3 官方「原生支持视觉理解」,标 image;kimi-k2.7-code 未声明,不标。
+        models=(PresetModel("kimi-k3", 1_048_576, 131_072,
+                            input=("text", "image")),
                 PresetModel("kimi-k2.7-code", 262_144, 32_768)),
     ),
     "moonshot-cn": Preset(
@@ -255,7 +295,9 @@ PRESETS: dict[str, Preset] = {
         label="月之暗面 Kimi(国内站)",
         base_url="https://api.moonshot.cn/v1",
         api_key_env="MOONSHOT_CN_API_KEY",
-        models=(PresetModel("kimi-k3", 1_048_576, 131_072),
+        # 视觉:Kimi K3 官方「原生支持视觉理解」,标 image;kimi-k2.7-code 未声明,不标。
+        models=(PresetModel("kimi-k3", 1_048_576, 131_072,
+                            input=("text", "image")),
                 PresetModel("kimi-k2.7-code", 262_144, 32_768)),
         note="两站 key 不通用;国际站是 `--preset moonshot`(`api.moonshot.ai`)",
     ),
@@ -281,14 +323,18 @@ PRESETS: dict[str, Preset] = {
         base_url="https://api.minimax.io/v1",
         api_key_env="MINIMAX_API_KEY",
         # MiniMax 模型页:M3 上下文 1M / 最大输出 128K(pi 目录同值)
-        models=(PresetModel("MiniMax-M3", 1_000_000, 131_072),),
+        # 视觉:MiniMax M3 是**原生多模态**模型(官方博客从第零步就多模态训练),标 image。
+        models=(PresetModel("MiniMax-M3", 1_000_000, 131_072,
+                            input=("text", "image")),),
     ),
     "minimax-cn": Preset(
         provider="minimax-cn",
         label="MiniMax(国内站)",
         base_url="https://api.minimax.cn/v1",
         api_key_env="MINIMAX_CN_API_KEY",
-        models=(PresetModel("MiniMax-M3", 1_000_000, 131_072),),
+        # 视觉:MiniMax M3 是**原生多模态**模型(官方博客从第零步就多模态训练),标 image。
+        models=(PresetModel("MiniMax-M3", 1_000_000, 131_072,
+                            input=("text", "image")),),
         note="两站 key 不通用;国际站是 `--preset minimax`(`api.minimax.io`)",
     ),
     # ── OpenCode:一个品牌的两个计费体系,拆成两个 provider(端点/模型集/额度都不同)
@@ -347,13 +393,15 @@ PRESETS: dict[str, Preset] = {
                             base_url="https://opencode.ai/inference/go/v1"),
                 PresetModel("kimi-k3", 1_048_576, 131_072,               # 同 moonshot 预置
                             api="openai-completions",
-                            base_url="https://opencode.ai/inference/go/v1"),
+                            base_url="https://opencode.ai/inference/go/v1",
+                            input=("text", "image")),
                 PresetModel("qwen3.7-plus", 1_000_000, 131_072,          # pi store 里是 Anthropic 形态
                             api="anthropic-messages",
                             base_url="https://opencode.ai/inference/go"),
                 PresetModel("gpt-5.6-luna", 1_050_000, 128_000,          # Responses 形态
                             api="openai-responses",
-                            base_url="https://opencode.ai/inference/go/v1")),
+                            base_url="https://opencode.ai/inference/go/v1",
+                            input=("text", "image"))),
         note="套餐额度体系(与 Zen 按量付费分开计费),与 Zen 共用 `OPENCODE_API_KEY`;"
              "端点按 API 形态分(`/inference/go/v1` / `/inference/go`),api/baseUrl 写在模型上;"
              "模型集以 `qi init --refresh opencode-go` 拉到的目录为准(比 Zen 少得多)"
@@ -448,6 +496,10 @@ def model_entry(model: PresetModel, preset: Preset | None = None) -> dict[str, A
         entry["api"] = api
     if base_url:
         entry["baseUrl"] = base_url
+    # 只在**能看图**时才写这一行:纯文本是缺省值,给每条模型都写一遍
+    # `"input": ["text"]` 只会把 models.json 撞成噪音(而且要改的人得先找到它)。
+    if "image" in model.input:
+        entry["input"] = list(model.input)
     return entry
 
 

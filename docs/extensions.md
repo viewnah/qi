@@ -217,7 +217,7 @@ qi doctor               # 诊断:装载失败 / 依赖契约 / 声明不一致
 | `ctx.ui` | **总是存在**(见 §8) |
 | `ctx.mode` | `tui` / `rpc` / `json` / `print`。组件层 UI 用 `ctx.mode == "tui"` 门控 |
 | `ctx.cwd` | 工作目录 |
-| `ctx.model` | `ModelView` —— **`str` 子类**:`ctx.model == "provider/model"` 与 `ctx.model.id` / `.contextWindow` **同时**成立 |
+| `ctx.model` | `ModelView` —— **`str` 子类**:`ctx.model == "provider/model"` 与 `ctx.model.id` / `.contextWindow` **同时**成立。`.input`(如 `["text", "image"]`)/ `.supportsImage` 告诉你它能不能收图 |
 | `ctx.thinkingLevel` / `ctx.thinking_level` | 当前思考级别 |
 | `ctx.hasUI` / `ctx.has_ui` | 是否有人在看(TUI/web=真,`-p`=假) |
 | `ctx.isProjectTrusted()` | 信任状态 |
@@ -296,7 +296,28 @@ api.register_tool(Tool(
 
 - **错误**:抛 `ToolError`(或返回 `ToolOutcome(status="error", …)`)→ 变成模型可读的 error 结果,回合继续。
 - **进度**:`ctx.on_update(partial)` 推 `tool_execution_update` 事件(TUI 会更新卡片)。
-- **`ctx`**:`workdir`(会话目录;`ctx.guard(path)` 能校验"不越界")、`abort`、`ui`、`project_trusted`、`tool_call_id`、`session_env`。
+- **`ctx`**:`workdir`(会话目录;`ctx.guard(path)` 能校验"不越界")、`abort`、`ui`、`project_trusted`、`tool_call_id`、`session_env`、`model_input`(本回合模型的输入模态,与 `ctx.model.supportsImage` 同源)。
+
+### 7.0 工具也可以返回图片
+
+`ToolOutcome.blocks` 能带图像块(形状同 `message.content` 的块数组):
+
+```python
+return ToolOutcome(
+    result="# shot.png [image: image/png, 1440x900]",   # 人和旧消费者看的文本
+    blocks=[{"type": "image", "mimeType": "image/png",
+             "data": b64, "width": 1440, "height": 900}],
+)
+```
+
+三件事由宿主负责,扩展不用操心:模型不支持图时块会被换成占位文本(不报错);`tool` 角色带图会被
+拆成 `tool` + `user` 两条发给 provider;落盘、压缩预算、HTML 导出、TUI 回放各自降级。
+
+但要**自己**先处理两件:①**尺寸与体积** —— provider 的单张图片上限是硬的(超大图会让它拒掉
+**整段会话**),用 `qi_agent.media.process_image()` 处理,别自己拼;②**先问能力** ——
+`ctx.model.supportsImage` 为假时,预先换成文字说明比仍送图更省钱(虽然宿主也会兑底)。
+
+`tool_result` 钩子可以改写或设置 `blocks`(`{"blocks": […]}`,传 `None` 退回纯文本)。
 - **动态注册**:装载后、事件里、命令里都能 `register_tool`,**下一轮**就能调。
 
 ### 7.1 并发:`executionMode`

@@ -198,6 +198,12 @@ def _apply_result_patch(outcome: ToolOutcome, patch: dict) -> None:
     """
     if patch.get("result") is not None:
         outcome.result = str(patch["result"])
+    if "blocks" in patch:
+        # 扩展可以**替工具**交出多段内容(文本 + 图):例如一个把 PDF 渲染成截图的
+        # 扩展不必重写工具本身。传 None / 空 list 表示退回纯文本 `result`。
+        raw = patch["blocks"]
+        outcome.blocks = ([b for b in raw if isinstance(b, dict)]
+                          if isinstance(raw, list) else None) or None
     if "details" in patch:
         outcome.details = patch["details"]
     status = patch.get("status")
@@ -525,7 +531,9 @@ class AgentRunner:
                             {"tool_name": call.name, "tool_call_id": call.id,
                              "input": call.args,
                              "result": outcome.result, "details": outcome.details,
-                             "status": outcome.status, "exit_code": outcome.exit_code},
+                             "status": outcome.status, "exit_code": outcome.exit_code,
+                             # 工具交出的多段内容(文本 + 图)。扩展看得见也改得动。
+                             "blocks": outcome.blocks},
                             abort)
                         if patched is not None:
                             self._report("tool_result", patched)
@@ -551,8 +559,19 @@ class AgentRunner:
                                                # 插件/工具给客户端看的自由结构。
                                                # 这一行以前不存在 —— 于是插件就算自己造了
                                                # details 也**到这一行就被扔掉**(design/web.md §16)。
-                                               "details": outcome.details})
-                        msgs.append(ChatMessage(role="tool", content=outcome.result,
+                                               "details": outcome.details,
+                                               # 多段内容(文本 + 图)。给**模型**看的:
+                                               # 请求边界(`build_provider_messages`)会把它
+                                               # 拆成 tool(文本) + user(附图)。None = 纯文本。
+                                               "blocks": outcome.blocks})
+                        # 工具结果作为一条消息进上下文。
+                        #
+                        # content 优先用 `blocks`:工具可能交回多段(文本 + 图),而
+                        # OpenAI 的 `role="tool"` 只收文本 —— 拆成 tool+user 是**请求
+                        # 边界**的事(`llm.build_provider_messages`),这里只管把块
+                        # 完整地存进对话历史(否则图在下一轮就消失了)。
+                        msgs.append(ChatMessage(role="tool",
+                                                content=outcome.blocks or outcome.result,
                                                 tool_call_id=call.id))
                 await self._emit("turn_end",
                                  {"turn_index": turn, "text": acc_text,

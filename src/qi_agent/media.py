@@ -127,8 +127,17 @@ class ProcessedImage:
 
         键名用 `mimeType` 而不是 `mime_type`:这是**对话内容的通用形状**,
         dsh/pi 的 JSONL 里都是 `mimeType`,保持一致才好互读。
+
+        `width`/`height` 是 qi 在这里额外带的:模型拿不到像素时(压缩摘要、TUI 回放、
+        HTML 的 `alt`)唯一能说的就是"那里有张多大的图"。不带的话这些地方全变成
+        `[图片 image/png]` —— 尺寸恰好是最有用的那一半信息。
         """
-        return {"type": "image", "data": self.data_b64, "mimeType": self.mime_type}
+        block: dict[str, Any] = {"type": "image", "data": self.data_b64,
+                                "mimeType": self.mime_type}
+        if self.width and self.height:
+            block["width"] = self.width
+            block["height"] = self.height
+        return block
 
 
 def format_dimension_note(original_width: int, original_height: int,

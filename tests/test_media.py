@@ -115,6 +115,12 @@ def test_block_shape_uses_camelcase_mimetype():
     assert "mime_type" not in block
 
 
+def test_block_carries_dimensions():
+    """块要带尺寸 —— 压缩摘要、TUI 回放、HTML 的 alt 都只能靠它说"那里有张多大的图"。"""
+    block = media.process_image(PNG_1X1, "image/png").block()
+    assert (block["width"], block["height"]) == (1, 1)
+
+
 @needs_pillow
 def test_mime_is_decided_by_magic_not_by_hint():
     """扩展名/提示说 PNG,但内容是 JPEG → 以文件头为准。

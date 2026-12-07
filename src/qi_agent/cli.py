@@ -69,6 +69,7 @@ from .settings import (
     parse_value,
     resolve_project_trust,
     save_settings,
+    session_dir,
     set_value,
     settings_scope_path,
     unset_value,
@@ -289,7 +290,9 @@ def root_callback(
             raise typer.Exit(code=2)
         return
     if export_file:
-        _cmd_export(session_id or "", Path(export_file))
+        # `--session-dir` 必须一并传:否则导出去看的是默认目录,而会话在用户
+        # 指定的目录里 —— 报「无可导出会话」但会话明明存在(实测踩过)。
+        _cmd_export(session_id or "", Path(export_file), session_dir_path=session_dir)
         raise typer.Exit()
     # `--` 之后一律当字面消息(click 已把标记吃掉,所以从 QiGroup 记下的分割点取回)
     after_dashdash = list(ctx.meta.get("qi_after_double_dash") or [])
@@ -584,8 +587,23 @@ def _install_exit_signal_handlers() -> Callable[[], None]:
     return restore
 
 
-def _cmd_export(session_id: str, out: Path) -> None:
-    store = SessionStore()
+def _cmd_export(session_id: str, out: Path, *, session_dir_path: str | None = None) -> None:
+    """`--export <文件>`:按扩展名导出(.html 自包含,其余抄原始 JSONL)。
+
+    `session_dir_path` 是 `--session-dir`:不传的话去默认目录找,而用户可能把会话
+    写在别处 —— 那就会「无可导出会话」,和实际状态矛盾。
+    """
+    if session_dir_path:
+        store = SessionStore(root=Path(session_dir_path).expanduser())
+    else:
+        # 与 TUI/运行时的优先级链一致:`--session-dir` > `settings.sessionDir` > 默认目录。
+        # 只看**合并后**的 settings(会话目录不该按「哪个文件写的」分别解析 —— 它就是
+        # 一个目录,项目里有就让整个仓库的会话都落在那里)。
+        try:
+            settings = load_settings()[0]
+        except SettingsError:
+            settings = QiSettings()     # 设置坏了不阻止导出:用默认目录试一下
+        store = SessionStore(root=session_dir(settings) or None)
     session = store.get(session_id) if session_id else store.latest()
     if session is None:
         console.print("[red]无可导出会话[/red]")

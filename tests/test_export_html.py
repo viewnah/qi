@@ -110,3 +110,35 @@ def test_cli_export_dispatches_by_extension(tmp_path, monkeypatch):
     assert "导出我" in html_out.read_text(encoding="utf-8")
     # JSONL 那条路没变:仍是整个会话文件(带 header)
     assert json.loads(json_out.read_text(encoding="utf-8").splitlines()[0])["type"] == "session"
+
+
+def test_cli_export_honours_session_dir(tmp_path, monkeypatch):
+    """`--session-dir` 必须对 `--export` 生效 —— 否则会话明明在,却报「无可导出会话」。
+
+    实测踩过:会话写在 `--session-dir` 指定的目录里,而 `_cmd_export` 硬编码
+    `SessionStore()`(默认目录)→ 导出一个空目录,用户看到的错误与实际状态矛盾。
+    """
+    import json
+
+    from qi_agent import paths
+    from qi_agent.session import SessionStore
+    from qi_agent.cli import app
+    from typer.testing import CliRunner
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv(paths.QI_AGENT_HOME, str(home))
+    # 会话写进**非默认**目录
+    elsewhere = tmp_path / "elsewhere"
+    store = SessionStore(root=elsewhere)
+    session = store.create("t", cwd=tmp_path)
+    store.append(session, _msg("user", "在别的目录里"))
+
+    out = tmp_path / "got.jsonl"
+    result = CliRunner().invoke(
+        app, ["--session-dir", str(elsewhere), "--session", session.id,
+              "--export", str(out)])
+    assert result.exit_code == 0, result.output
+    assert "在别的目录里" in out.read_text(encoding="utf-8")
+    # 导出的是完整会话文件(带 header)
+    assert json.loads(out.read_text(encoding="utf-8").splitlines()[0])["type"] == "session"
